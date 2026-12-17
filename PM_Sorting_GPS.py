@@ -10,10 +10,18 @@ using the photos' GPS EXIF data and a control-point CSV, and builds a web map.
     Detection is by value range, so headers/column order don't matter.
   * Each photo is assigned to the NEAREST PM within --radius metres (default 30).
   * Photos are COPIED (originals untouched) unless you pass --move.
+  * START/END is worked out from photo TIMES, not AM/PM. For each PM the photos are put
+    in time order. Photos less than --min-gap hours apart (default 1) are one "set"
+    (the setup photos, or the pack-down photos). The first set is START, the next set
+    is END (if it is within --max-obs hours, default 18), then the pairing repeats.
 
 Output folder (default: <photos>/../sorted):
-    PM12345/2026-11-24/START/   photos taken before midday (set up)
-    PM12345/2026-11-24/END/     photos taken after midday (pack down)
+    PM12345/2026-11-24_0745/START/   photos at the start of one observation (set up)
+    PM12345/2026-11-24_0745/END/     photos at the end of that observation (pack down)
+    PM12345/2026-11-25_0802/SINGLE/  one set of photos with no partner - check these
+    (one folder per observation, named by when it started, so night and short
+     observations work too)
+    observations.csv    PM, start, end and approx. duration of every observation
     _unmatched/         GPS photos not within the radius of any PM
     _no_gps/            photos with no GPS data
     _thumbs/            small thumbnails used by the map
@@ -190,6 +198,41 @@ def move_file(src, dst):
     os.unlink(src)
 
 
+def cluster_events(items, gap_hours):
+    """items: [(datetime, file)] sorted by time. Photos closer than gap_hours to the
+    previous photo belong to the same 'event' (e.g. all the set-up photos)."""
+    events, cur = [], []
+    for t, f in items:
+        if cur and (t - cur[-1][0]).total_seconds() < gap_hours * 3600:
+            cur.append((t, f))
+        else:
+            if cur:
+                events.append(cur)
+            cur = [(t, f)]
+    if cur:
+        events.append(cur)
+    return events
+
+
+def pair_events(events, max_hours):
+    """Walk the events in time order: an event followed by another within max_hours is a
+    START/END pair; an event with no partner is left on its own. -> [(start, end|None)]"""
+    obs, i = [], 0
+    while i < len(events):
+        if i + 1 < len(events) and (events[i + 1][0][0] - events[i][-1][0]).total_seconds() <= max_hours * 3600:
+            obs.append((events[i], events[i + 1]))
+            i += 2
+        else:
+            obs.append((events[i], None))
+            i += 1
+    return obs
+
+
+def fmt_dur(td):
+    mins = int(td.total_seconds() // 60)
+    return f"{mins // 60} h {mins % 60:02d} min"
+
+
 def unique_dest(folder, name):
     dest = folder / name
     i = 1
@@ -309,13 +352,13 @@ def _mac_ask_path(title, label, default, want_dir):
         default, note = text, "\\n\\n(That path wasn't found - please check it.)"
 
 
-def _mac_ask_radius(default):
+def _mac_ask_number(title, text, default, button, example):
+    """Number prompt. `text` may contain \\n (already AppleScript-escaped)."""
     note = ""
     while True:
         out = _osa(
-            'set r to display dialog "Search radius in metres.\\nPhotos within this distance of a PM '
-            f'are filed under it.{note}" default answer "{default:g}" with title "PM Photo Sorter (3/3)" '
-            'buttons {"Cancel", "Sort photos"} default button "Sort photos" cancel button "Cancel"\n'
+            f'set r to display dialog "{text}{note}" default answer "{default:g}" with title "{_q(title)}" '
+            f'buttons {{"Cancel", "{button}"}} default button "{button}" cancel button "Cancel"\n'
             'return text returned of r')
         if out is None:
             return None
@@ -325,26 +368,34 @@ def _mac_ask_radius(default):
             val = 0
         if val > 0:
             return val
-        default, note = default, "\\n\\n(Enter a number, e.g. 30.)"
+        note = f"\\n\\n(Enter a number, e.g. {example}.)"
 
 
-def ask_settings_mac(photos, csv_path, radius):
+def ask_settings_mac(photos, csv_path, radius, min_gap):
     """Native macOS dialogs (always open in front, no tkinter needed). None if cancelled."""
-    p = _mac_ask_path("PM Photo Sorter (1/3)", "Photo folder - paste the path, or click Browse...", photos, True)
+    p = _mac_ask_path("PM Photo Sorter (1/4)", "Photo folder - paste the path, or click Browse...", photos, True)
     if p is None:
         return None
-    c = _mac_ask_path("PM Photo Sorter (2/3)", "Control point CSV - paste the path, or click Browse...", csv_path, False)
+    c = _mac_ask_path("PM Photo Sorter (2/4)", "Control point CSV - paste the path, or click Browse...", csv_path, False)
     if c is None:
         return None
-    r = _mac_ask_radius(radius)
+    r = _mac_ask_number("PM Photo Sorter (3/4)",
+                        "Search radius in metres.\\nPhotos within this distance of a PM are filed under it.",
+                        radius, "Next", "30")
     if r is None:
         return None
-    return p, c, r
+    g = _mac_ask_number("PM Photo Sorter (4/4)",
+                        "Minimum hours between START and END photos.\\nPhotos taken closer together than this "
+                        "count as the same set (e.g. all the set-up photos).\\nUse a smaller number for short observations.",
+                        min_gap, "Sort photos", "1")
+    if g is None:
+        return None
+    return p, c, r, g
 
 
-def ask_settings(photos, csv_path, radius):
-    """Pop-up window for photo folder, control CSV and search radius.
-    Returns (photos, csv, radius), None if cancelled, or "nogui" if no pop-up is possible."""
+def ask_settings(photos, csv_path, radius, min_gap):
+    """Pop-up window for photo folder, control CSV, search radius and minimum gap.
+    Returns (photos, csv, radius, min_gap), None if cancelled, or "nogui" if no pop-up is possible."""
     try:
         import tkinter as tk
         from tkinter import ttk, filedialog, messagebox
@@ -358,6 +409,7 @@ def ask_settings(photos, csv_path, radius):
     frm.grid()
     v_photos, v_csv = tk.StringVar(value=photos), tk.StringVar(value=csv_path)
     v_rad = tk.StringVar(value=f"{radius:g}")
+    v_gap = tk.StringVar(value=f"{min_gap:g}")
     result = {}
 
     def browse_folder():
@@ -386,7 +438,14 @@ def ask_settings(photos, csv_path, radius):
         except ValueError:
             messagebox.showerror("Search radius", "Enter a radius in metres, e.g. 30.", parent=root)
             return
-        result["v"] = (p, c, r)
+        try:
+            g = float(v_gap.get())
+            if g <= 0:
+                raise ValueError
+        except ValueError:
+            messagebox.showerror("Minimum gap", "Enter the minimum hours between START and END photos, e.g. 1.", parent=root)
+            return
+        result["v"] = (p, c, r, g)
         root.destroy()
 
     ttk.Label(frm, text="Photo folder (paste a path or Browse)").grid(row=0, column=0, columnspan=2, sticky="w")
@@ -403,8 +462,14 @@ def ask_settings(photos, csv_path, radius):
     ttk.Spinbox(rad, from_=1, to=500, increment=5, textvariable=v_rad, width=7).pack(side="left")
     ttk.Label(rad, text="  photos within this distance of a PM are filed under it").pack(side="left")
 
+    ttk.Label(frm, text="Minimum hours between START and END photos").grid(row=6, column=0, columnspan=2, sticky="w")
+    gap = ttk.Frame(frm)
+    gap.grid(row=7, column=0, columnspan=2, sticky="w", pady=(2, 14))
+    ttk.Spinbox(gap, from_=0.25, to=24, increment=0.25, textvariable=v_gap, width=7).pack(side="left")
+    ttk.Label(gap, text="  photos closer together than this are one set (use less for short observations)").pack(side="left")
+
     btns = ttk.Frame(frm)
-    btns.grid(row=6, column=0, columnspan=2, sticky="e")
+    btns.grid(row=8, column=0, columnspan=2, sticky="e")
     ttk.Button(btns, text="Cancel", command=root.destroy).pack(side="right")
     ttk.Button(btns, text="Sort photos", command=run, default="active").pack(side="right", padx=(0, 8))
 
@@ -421,18 +486,20 @@ def ask_settings(photos, csv_path, radius):
     return result.get("v")
 
 
-def ask_settings_terminal(photos, csv_path, radius):
+def ask_settings_terminal(photos, csv_path, radius, min_gap):
     """Fallback when tkinter isn't available: same questions in the terminal."""
     print("No pop-up available (tkinter missing) - answering in the terminal.")
     print("Press Enter to accept the value in [brackets]. You can drag a file/folder into the window.\n")
     p = clean_path(input(f"Photo folder [{photos}]: ")) or photos
     c = clean_path(input(f"Control CSV   [{csv_path}]: ")) or csv_path
     r = input(f"Search radius in metres [{radius:g}]: ").strip()
+    g = input(f"Minimum hours between START and END photos [{min_gap:g}]: ").strip()
     try:
         r = float(r) if r else radius
+        g = float(g) if g else min_gap
     except ValueError:
-        sys.exit("Radius must be a number.")
-    return p, c, r
+        sys.exit("Radius and minimum hours must be numbers.")
+    return p, c, r, g
 
 
 def show_done(report, map_path):
@@ -471,8 +538,11 @@ def main():
     ap.add_argument("--out", help="output folder (default: 'sorted' next to the photos folder)")
     ap.add_argument("--radius", type=float, help="match radius in metres (default 30)")
     ap.add_argument("--zone", type=int, help="MGA zone if CSV is Easting/Northing (default: auto from photos, else 55)")
-    ap.add_argument("--split-hour", type=float, default=12.0,
-                    help="photos before this local hour (0-24) are START, after are END (default 12 = midday)")
+    ap.add_argument("--min-gap", type=float,
+                    help="photos closer together than this many hours are one set; START and END must be at "
+                         "least this far apart (default 1)")
+    ap.add_argument("--max-obs", type=float, default=18.0,
+                    help="longest START-to-END time, in hours, still treated as one observation (default 18)")
     ap.add_argument("--move", action="store_true", help="move photos instead of copying")
     ap.add_argument("--terminal", action="store_true", help="answer the questions in the terminal instead of a pop-up")
     args = ap.parse_args()
@@ -482,24 +552,27 @@ def main():
         d_photos = clean_path(args.photos) or DEFAULT_PHOTOS
         d_csv = clean_path(args.csv) or DEFAULT_CSV
         d_rad = args.radius or 30.0
+        d_gap = args.min_gap or 1.0
         print("Opening the input window... (if you can't see it, check the Dock or behind VS Code)")
         got = "nogui"
         if not args.terminal:
             if sys.platform == "darwin":
                 try:
-                    got = ask_settings_mac(d_photos, d_csv, d_rad)
+                    got = ask_settings_mac(d_photos, d_csv, d_rad, d_gap)
                 except Exception as e:
                     print(f"(native dialog failed: {e})")
                     got = "nogui"
             if got == "nogui":
-                got = ask_settings(d_photos, d_csv, d_rad)
+                got = ask_settings(d_photos, d_csv, d_rad, d_gap)
         if got == "nogui":
-            got = ask_settings_terminal(d_photos, d_csv, d_rad)
+            got = ask_settings_terminal(d_photos, d_csv, d_rad, d_gap)
         if got is None:
             sys.exit("Cancelled.")
-        args.photos, args.csv, args.radius = got
+        args.photos, args.csv, args.radius, args.min_gap = got
     if args.radius is None:
         args.radius = 30.0
+    if args.min_gap is None:
+        args.min_gap = 1.0
 
     photos_dir = Path(clean_path(args.photos))
     csv_path = Path(clean_path(args.csv))
@@ -540,29 +613,51 @@ def main():
     for p in pms:
         p["photos"] = []
     rows, map_photos = [], []
-    sessions = {}  # (pm, date) -> set of {"START","END"}
 
+    # 3a. Decide which PM each photo belongs to. This is done for ALL photos first,
+    #     because START/END can only be worked out once every photo of a PM is known.
+    info, per_pm = {}, {}
+    for f in files:
+        pos, when = gps[f], photo_time(f)
+        best = dist = None
+        if pos:
+            best, dist = min(((p, haversine(pos[0], pos[1], p["lat"], p["lon"])) for p in pms), key=lambda t: t[1])
+            if dist <= args.radius and when:
+                per_pm.setdefault(best["name"], []).append((when, f))
+        info[f] = (pos, when, best, dist)
+
+    # 3b. Per PM: time-order the photos, group into sets, pair START/END.
+    role, obs_list = {}, []   # role[file] = (observation folder name, START/END/SINGLE)
+    for pm_name, items in sorted(per_pm.items()):
+        items.sort(key=lambda x: x[0])
+        for s, e in pair_events(cluster_events(items, args.min_gap), args.max_obs):
+            name = s[0][0].strftime("%Y-%m-%d_%H%M")
+            for _, f in s:
+                role[f] = (name, "START" if e else "SINGLE")
+            if e:
+                for _, f in e:
+                    role[f] = (name, "END")
+            obs_list.append({"pm": pm_name, "folder": name, "start": s[-1][0],
+                             "end": e[0][0] if e else None, "n_start": len(s), "n_end": len(e) if e else 0})
+
+    # 3c. Copy / move into place
     for i, f in enumerate(files, 1):
         if i % 5 == 0 or i == len(files):
             print(f"\r  Sorting photo {i}/{len(files)}", end="", flush=True)
-        pos = gps[f]
-        when = photo_time(f)  # read before any move
+        pos, when, best, dist = info[f]
         when_s = when.strftime("%Y-%m-%d %H:%M:%S") if when else ""
         if pos is None:
             dest = unique_dest(_mk(out / "_no_gps"), f.name)
             op(str(f), str(dest))
-            rows.append([f.name, "", "", "", "", "no_gps", when_s, ""])
+            rows.append([f.name, "", "", "", "", "no_gps", when_s, "", ""])
             continue
         lat, lon = pos
-        best, dist = min(((p, haversine(lat, lon, p["lat"], p["lon"])) for p in pms), key=lambda t: t[1])
-        session = ""
+        session = obs_name = ""
         if dist <= args.radius:
             folder, pm_name, status = out / safe(best["name"]), best["name"], "matched"
             if when:
-                hour = when.hour + when.minute / 60
-                session = "START" if hour < args.split_hour else "END"
-                folder = folder / when.strftime("%Y-%m-%d") / session
-                sessions.setdefault((pm_name, when.strftime("%Y-%m-%d")), set()).add(session)
+                obs_name, session = role[f]
+                folder = folder / obs_name / session
             else:
                 folder = folder / "_no_timestamp"
         else:
@@ -580,14 +675,25 @@ def main():
         map_photos.append(entry)
         if pm_name:
             best["photos"].append(entry)
-        rows.append([f.name, pm_name or "", f"{dist:.1f}", f"{lat:.7f}", f"{lon:.7f}", status, when_s, session])
+        rows.append([f.name, pm_name or "", f"{dist:.1f}", f"{lat:.7f}", f"{lon:.7f}", status, when_s, session, obs_name])
 
     print()
     # 4. outputs
     with open(out / "photo_assignments.csv", "w", newline="", encoding="utf-8-sig") as fh:
         w = csv.writer(fh)
-        w.writerow(["photo", "pm", "distance_m", "lat", "lon", "status", "taken", "session"])
+        w.writerow(["photo", "pm", "distance_m", "lat", "lon", "status", "taken", "session", "observation"])
         w.writerows(rows)
+
+    with open(out / "observations.csv", "w", newline="", encoding="utf-8-sig") as fh:
+        w = csv.writer(fh)
+        w.writerow(["pm", "observation_folder", "start_photo_time", "end_photo_time",
+                    "approx_duration_h", "start_photos", "end_photos", "note"])
+        for o in sorted(obs_list, key=lambda o: (o["pm"], o["start"])):
+            dur = (o["end"] - o["start"]).total_seconds() / 3600 if o["end"] else ""
+            w.writerow([o["pm"], o["folder"], o["start"].strftime("%Y-%m-%d %H:%M"),
+                        o["end"].strftime("%Y-%m-%d %H:%M") if o["end"] else "",
+                        f"{dur:.2f}" if dur != "" else "", o["n_start"], o["n_end"],
+                        "" if o["end"] else "only one set of photos - check"])
 
     data = {"pms": [{"name": p["name"], "lat": p["lat"], "lon": p["lon"], "photos": p["photos"]} for p in pms],
             "photos": map_photos}
@@ -607,10 +713,19 @@ def main():
               f"No GPS: {n_nogps}  (_no_gps/)"]
     if missing:
         report.append(f"PMs with no photos: {', '.join(missing)}")
-    incomplete = [(pm, d, s) for (pm, d), s in sorted(sessions.items()) if len(s) < 2]
-    if incomplete:
-        report += ["", "Days with only one session (missing START or END):"]
-        report += [f"  {pm}  {d}  has {next(iter(s))} only" for pm, d, s in incomplete]
+    obs_sorted = sorted(obs_list, key=lambda o: (o["pm"], o["start"]))
+    singles = [o for o in obs_sorted if not o["end"]]
+    if singles:
+        report += ["", "CHECK - only one set of photos (no matching START/END):"]
+        report += [f"  {o['pm']}  {o['start']:%Y-%m-%d %H:%M}" for o in singles]
+    paired = [o for o in obs_sorted if o["end"]]
+    if paired:
+        report += ["", f"Observations found ({len(paired)}), photo START -> photo END:"]
+        for o in paired:
+            b = o["end"]
+            b_s = f"{b:%H:%M}" if b.date() == o["start"].date() else f"{b:%Y-%m-%d %H:%M}"
+            report.append(f"  {o['pm']}  {o['start']:%Y-%m-%d %H:%M} -> {b_s}  ({fmt_dur(b - o['start'])})")
+        report.append("  (full list in observations.csv)")
     n_nots = sum(1 for p in map_photos if p["pm"] and not p["when"])
     if n_nots:
         report.append(f"{n_nots} matched photo(s) had no capture time -> <PM>/_no_timestamp/")
